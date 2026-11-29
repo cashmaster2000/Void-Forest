@@ -1,6 +1,6 @@
 --[[
 ================================================================================
- VOID FOREST - FOREST CLIENT  (v1.1.0)
+ VOID FOREST - FOREST CLIENT  (v1.2.0)
  Single-file Roblox Luau LocalScript for "99 Nights in the Forest"-style games.
 
  SETUP (LocalScript version)
@@ -8,30 +8,39 @@
    2. Insert a LocalScript into StarterPlayer > StarterPlayerScripts.
    3. Paste this entire file into it and press Play.
    4. Toggle the window with RightShift, or tap the round "VF" button.
-   5. Verify object names in the game and edit the keyword lists in
-      makeDefaults() below (Resource.Types, Kid.Keywords, Hunger.FoodKeywords).
+   5. Use the Dump helper (command bar, while playing) to find real names:
+        _G.__VOID_FOREST_INSTANCE.Dump("kid")
+        _G.__VOID_FOREST_INSTANCE.Dump("log")
+      then edit the keyword lists in makeDefaults() below.
+
+ CHANGES IN 1.2.0
+   - Kid ESP now tracks NPC models in Workspace as well as Players.
+   - Resource keywords widened; camelCase names ("WoodLog") now match.
+   - Collection only attempts items that have a usable ProximityPrompt in range
+     (no more false "failed" results / 10 s lockouts on items without prompts).
+   - Added API.Dump(keyword) name-finder.
 
  WHAT WORKS PURELY CLIENT-SIDE
-   - Kid ESP, Resource ESP, GUI, hunger *display* (if a value can be found).
+   - Kid ESP, Resource ESP, tracers, GUI, hunger *display* (if a value is found).
 
  WHAT REQUIRES SERVER SUPPORT / VERIFIED GAME INTERNALS
-   - Hunger is server-authoritative. Nothing here changes it. Auto-eat only calls
-     Tool:Activate() on a food Tool you hold; the server decides the result.
+   - Hunger is server-authoritative. Auto-eat only calls Tool:Activate() on a
+     food Tool you hold; the server decides the result.
    - Collection uses ProximityPrompt:InputHoldBegin/End (documented, client-side).
-     The server still validates distance/ownership. ClickDetector- or
-     RemoteEvent-based pickups need a verified integration point: set
+     ClickDetector- or RemoteEvent-based pickups need a verified integration:
        _G.__VOID_FOREST_INSTANCE.Integration.CollectResource = function(inst, category) ... return true/false end
        _G.__VOID_FOREST_INSTANCE.Integration.EatFood = function(tool) ... end
      No remotes are guessed or fabricated by this script.
-   - Object/attribute/tag names used for detection are configurable guesses,
-     not verified game facts.
+   - StreamingEnabled: objects outside the streaming radius do not exist on the
+     client, so they cannot be detected until they stream in.
+   - Object/attribute/tag names are configurable guesses, not verified facts.
 
  NOTE: Configuration is not persisted between sessions (no file APIs used).
 ================================================================================
 ]]
 
 --------------------------------------------------------------------------------
--- SECTION 2: SERVICES (declared first so duplicate-init protection can run)
+-- SERVICES
 --------------------------------------------------------------------------------
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -46,7 +55,7 @@ if not LocalPlayer then
 	return
 end
 
-local VERSION = "1.1.0"
+local VERSION = "1.2.0"
 local GLOBAL_KEY = "__VOID_FOREST_INSTANCE"
 
 -- Duplicate initialization prevention: unload any previous instance first.
@@ -58,18 +67,17 @@ do
 end
 
 local unloaded = false
-local connections = {} -- every long-lived connection is tracked here
+local connections = {}
 
 local function track(conn)
 	connections[#connections + 1] = conn
 	return conn
 end
 
--- Forward declarations (defined in later sections)
 local Unload, ResetConfig
 
 --------------------------------------------------------------------------------
--- SECTION 1: CONFIGURATION
+-- CONFIGURATION
 --------------------------------------------------------------------------------
 local function makeDefaults()
 	return {
@@ -82,8 +90,11 @@ local function makeDefaults()
 			FillTransparency = 0.55,
 			OutlineTransparency = 0,
 			MaxDistance = 1000,
-			MatchNames = true, -- name matching can false-positive on usernames containing "kid"
-			Keywords = { "kid" },
+			TrackPlayers = true, -- players whose name/attributes/team/tags match
+			TrackNPCs = true,    -- NPC models in Workspace
+			MatchNames = true,
+			Keywords = { "kid", "child" },
+			Exclude = { "kidnap" },
 		},
 		Resource = {
 			Enabled = true,
@@ -94,11 +105,11 @@ local function makeDefaults()
 			MaxVisible = 20,      -- Roblox renders max ~31 Highlights at once
 			MaxVisiblePerf = 10,
 			AttributeKeys = { "ItemName", "ItemType", "ResourceType", "Type" },
-			Order = { "Logs", "Scrap", "Metal", "Chests" }, -- add more type names here (and in Types)
+			Order = { "Logs", "Scrap", "Metal", "Chests" },
 			Types = {
 				Logs = { Show = true, Keywords = { "log" }, Color = Color3.fromHex("#FF8A1F") },
-				Scrap = { Show = true, Keywords = { "scrap" }, Color = Color3.fromHex("#9B30FF") },
-				Metal = { Show = true, Keywords = { "metal" }, Color = Color3.fromHex("#22E5FF") },
+				Scrap = { Show = true, Keywords = { "scrap", "bolt", "tire", "tyre", "gear" }, Color = Color3.fromHex("#9B30FF") },
+				Metal = { Show = true, Keywords = { "metal", "sheet" }, Color = Color3.fromHex("#22E5FF") },
 				Chests = { Show = true, Keywords = { "chest" }, Color = Color3.fromHex("#FFE23B") },
 			},
 		},
@@ -108,7 +119,7 @@ local function makeDefaults()
 			Resources = true,
 			Thickness = 1.5,
 			Transparency = 0.15,
-			FromCenter = false, -- false = from bottom-center of the screen
+			FromCenter = false,
 		},
 		Collect = {
 			Enabled = false,
@@ -134,14 +145,13 @@ end
 
 local Config = makeDefaults()
 
--- Optional, user-supplied integration points (verified game-specific logic only).
 local Integration = {
 	CollectResource = nil, -- function(instance, categoryName) -> boolean
 	EatFood = nil,         -- function(tool)
 }
 
 --------------------------------------------------------------------------------
--- SECTION 3: UTILITY FUNCTIONS
+-- UTILITY FUNCTIONS
 --------------------------------------------------------------------------------
 local clamp = math.clamp
 
@@ -157,9 +167,11 @@ local function escapePattern(s)
 	return (string.gsub(s, "[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0"))
 end
 
--- Keyword must start at a word boundary ("log" matches "Log", "Logs", not "Catalog").
+-- Keyword must start at a word boundary. camelCase is split first, so
+-- "log" matches "Log", "Logs", "WoodLog" but not "Catalog".
 local function matchesKeyword(name, keyword)
-	return string.find(lower(name), "%f[%a]" .. escapePattern(lower(keyword))) ~= nil
+	local spaced = string.gsub(tostring(name), "(%l)(%u)", "%1 %2")
+	return string.find(lower(spaced), "%f[%a]" .. escapePattern(lower(keyword))) ~= nil
 end
 
 local function destroy(inst)
@@ -189,7 +201,6 @@ local function tween(inst, duration, props)
 	return nil
 end
 
--- Best part to anchor visuals/distance to; safe for missing PrimaryPart.
 local function getAnchorPart(inst)
 	if typeof(inst) ~= "Instance" then return nil end
 	if inst:IsA("BasePart") then return inst end
@@ -229,7 +240,7 @@ local function guard(name, fn, ...)
 	end
 end
 
--- Palette --------------------------------------------------------------------
+-- Palette
 local C = {
 	Bg = Color3.fromHex("#08060D"),
 	Bg2 = Color3.fromHex("#120B1C"),
@@ -245,7 +256,6 @@ local C = {
 }
 local WHITE = Color3.new(1, 1, 1)
 
--- Instance builder helpers ----------------------------------------------------
 local function new(className, props, children)
 	local inst = Instance.new(className)
 	local parent
@@ -301,25 +311,26 @@ local function makeLabel(parent, text, size, color, font, props)
 end
 
 --------------------------------------------------------------------------------
--- SHARED STATE (tracking tables; cleaned in Section 13)
+-- SHARED STATE
 --------------------------------------------------------------------------------
 local espFolder = nil
-local kidEntries = {}   -- [Player] = entry
+local kidEntries = {}   -- [Player or Model] = entry
 local resEntries = {}   -- [Instance] = entry
+local npcKids = {}      -- [Model] = true
 local resCount = 0
 local kidCount = 0
 local kidDirty = true
-local playerConns = {}  -- [Player] = { connections }
-local tracerGui = nil      -- ScreenGui holding the pooled tracer line Frames
+local playerConns = {}
+local tracerGui = nil
 local tracerPool = {}
 local tracerUsed = 0
-local wantedList = {}      -- resource entries currently shown (tracer targets)
-local ui = {}           -- live GUI widget references
-local refreshers = {}   -- functions that re-sync GUI controls to Config
-local activeDrag = nil  -- function(inputPosition) while a slider/window drag is active
+local wantedList = {}
+local ui = {}
+local refreshers = {}
+local activeDrag = nil
 
 --------------------------------------------------------------------------------
--- SECTION 4: GUI INITIALIZATION
+-- GUI
 --------------------------------------------------------------------------------
 local orders = setmetatable({}, { __mode = "k" })
 local function nextOrder(parent)
@@ -423,19 +434,19 @@ local function createSlider(parent, text, min, max, step, getter, setter, fmt)
 		Size = UDim2.fromOffset(110, 18),
 		TextXAlignment = Enum.TextXAlignment.Right,
 	})
-	local track = new("Frame", {
+	local trackBar = new("Frame", {
 		Position = UDim2.new(0, 12, 1, -18),
 		Size = UDim2.new(1, -24, 0, 6),
 		BackgroundColor3 = C.Bg,
 		BorderSizePixel = 0,
 		Parent = row,
 	})
-	corner(track, 3)
+	corner(trackBar, 3)
 	local fill = new("Frame", {
 		Size = UDim2.fromScale(0, 1),
 		BackgroundColor3 = WHITE,
 		BorderSizePixel = 0,
-		Parent = track,
+		Parent = trackBar,
 	})
 	corner(fill, 3)
 	addGradient(fill, C.Accent, C.Pink, 0)
@@ -446,7 +457,7 @@ local function createSlider(parent, text, min, max, step, getter, setter, fmt)
 		BackgroundColor3 = C.Text,
 		BorderSizePixel = 0,
 		ZIndex = 2,
-		Parent = track,
+		Parent = trackBar,
 	})
 	corner(knob, 7)
 	stroke(knob, C.Pink, 2)
@@ -467,9 +478,9 @@ local function createSlider(parent, text, min, max, step, getter, setter, fmt)
 		valueLabel.Text = fmt(v)
 	end
 	local function setFromX(x)
-		local width = track.AbsoluteSize.X
+		local width = trackBar.AbsoluteSize.X
 		if width <= 0 then return end
-		local rel = clamp((x - track.AbsolutePosition.X) / width, 0, 1)
+		local rel = clamp((x - trackBar.AbsolutePosition.X) / width, 0, 1)
 		local v = min + rel * (max - min)
 		v = math.floor(v / step + 0.5) * step
 		v = tonumber(string.format("%.3f", clamp(v, min, max)))
@@ -588,7 +599,6 @@ local function buildGui()
 		warn("[VOID FOREST] PlayerGui unavailable; running without GUI.")
 		return false
 	end
-	-- GUI recreation protection
 	local old = playerGui:FindFirstChild("VoidForestGui")
 	if old then old:Destroy() end
 
@@ -616,7 +626,7 @@ local function buildGui()
 	ui.window = window
 	ui.scale = new("UIScale", { Scale = Config.Settings.GuiScale, Parent = window })
 
-	-- Header -------------------------------------------------------------------
+	-- Header
 	local header = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 46),
 		BackgroundTransparency = 1,
@@ -662,7 +672,7 @@ local function buildGui()
 		Parent = window,
 	})
 
-	-- Window dragging (scale-based so it is independent of GUI scale)
+	-- Window dragging
 	header.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			local startMouse = input.Position
@@ -679,7 +689,7 @@ local function buildGui()
 		end
 	end)
 
-	-- Launcher (also works on touch devices)
+	-- Launcher
 	local launcher = new("TextButton", {
 		Name = "Launcher",
 		Position = UDim2.fromOffset(14, 14),
@@ -705,7 +715,7 @@ local function buildGui()
 	hideBtn.MouseButton1Click:Connect(function() ui.setVisible(false) end)
 	launcher.MouseButton1Click:Connect(ui.toggleVisible)
 
-	-- Sidebar ------------------------------------------------------------------
+	-- Sidebar
 	local sidebar = new("Frame", {
 		Position = UDim2.fromOffset(10, 56),
 		Size = UDim2.new(0, 150, 1, -66),
@@ -719,7 +729,7 @@ local function buildGui()
 	})
 	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = tabHolder })
 
-	-- Player card (player info + hunger status)
+	-- Player card
 	local card = new("Frame", {
 		AnchorPoint = Vector2.new(0, 1),
 		Position = UDim2.fromScale(0, 1),
@@ -756,7 +766,7 @@ local function buildGui()
 		Position = UDim2.fromOffset(10, 68), Size = UDim2.new(1, -20, 0, 14), TextTruncate = Enum.TextTruncate.AtEnd,
 	})
 
-	-- Content ------------------------------------------------------------------
+	-- Content
 	local content = new("Frame", {
 		Position = UDim2.fromOffset(170, 56),
 		Size = UDim2.new(1, -180, 1, -88),
@@ -833,12 +843,14 @@ local function buildGui()
 		return page
 	end
 
-	-- PLAYER ESP TAB -----------------------------------------------------------
+	-- PLAYER ESP TAB
 	do
 		local page = createTab("Player ESP", 1)
 		createSection(page, "Kid ESP")
 		createToggle(page, "Kid ESP", function() return Config.Kid.Enabled end, function(v) Config.Kid.Enabled = v; kidDirty = true end)
-		createToggle(page, "Show usernames", function() return Config.Kid.ShowNames end, function(v) Config.Kid.ShowNames = v end)
+		createToggle(page, "Track NPC kids", function() return Config.Kid.TrackNPCs end, function(v) Config.Kid.TrackNPCs = v; kidDirty = true end)
+		createToggle(page, "Track player kids", function() return Config.Kid.TrackPlayers end, function(v) Config.Kid.TrackPlayers = v; kidDirty = true end)
+		createToggle(page, "Show names", function() return Config.Kid.ShowNames end, function(v) Config.Kid.ShowNames = v end)
 		createToggle(page, "Show distance", function() return Config.Kid.ShowDistance end, function(v) Config.Kid.ShowDistance = v end)
 		createToggle(page, "Through-wall visibility", function() return Config.Kid.ThroughWalls end, function(v) Config.Kid.ThroughWalls = v end)
 		createColorRow(page, "ESP color", function() return Config.Kid.Color end, function(c) Config.Kid.Color = c end)
@@ -855,7 +867,7 @@ local function buildGui()
 		ui.kidInfo = createInfoRow(page, "Kids detected")
 	end
 
-	-- RESOURCES TAB ------------------------------------------------------------
+	-- RESOURCES TAB
 	do
 		local page = createTab("Resources", 2)
 		createSection(page, "Resource ESP")
@@ -888,7 +900,7 @@ local function buildGui()
 		ui.resInfo = createInfoRow(page, "Resources tracked")
 	end
 
-	-- COLLECTION TAB -----------------------------------------------------------
+	-- COLLECTION TAB
 	do
 		local page = createTab("Collection", 3)
 		createSection(page, "Collection Assist")
@@ -918,7 +930,7 @@ local function buildGui()
 		ui.eatInfo = createInfoRow(page, "Eat status")
 	end
 
-	-- SETTINGS TAB -------------------------------------------------------------
+	-- SETTINGS TAB
 	do
 		local page = createTab("Settings", 4)
 		createSection(page, "Performance")
@@ -956,64 +968,82 @@ local function buildGui()
 end
 
 --------------------------------------------------------------------------------
--- SECTION 5: PLAYER DETECTION
+-- KID DETECTION (players + NPC models)
 --------------------------------------------------------------------------------
-local function isKidPlayer(player, character)
-	local cfg = Config.Kid
-	local function hasKeyword(s)
-		for _, kw in ipairs(cfg.Keywords) do
-			if containsPlain(s, kw) then return true end
-		end
-		return false
+local function hasKidKeyword(s)
+	local low = lower(s)
+	for _, ex in ipairs(Config.Kid.Exclude) do
+		if string.find(low, lower(ex), 1, true) then return false end
 	end
+	for _, kw in ipairs(Config.Kid.Keywords) do
+		if string.find(low, lower(kw), 1, true) then return true end
+	end
+	return false
+end
 
-	-- Method 1: character / player / display names
-	if cfg.MatchNames then
-		if hasKeyword(character.Name) or hasKeyword(player.Name) or hasKeyword(player.DisplayName) then
-			return true, "name"
-		end
-	end
-	-- Method 2: attributes on character and player
-	for _, holder in ipairs({ character, player }) do
-		for key, value in pairs(holder:GetAttributes()) do
-			if hasKeyword(key) then
-				if value == true
-					or (type(value) == "string" and value ~= "" and lower(value) ~= "false")
-					or (type(value) == "number" and value ~= 0) then
-					return true, "attribute"
-				end
-			elseif type(value) == "string" and hasKeyword(value) then
-				return true, "attribute"
+local function holderMatchesKid(holder)
+	for key, value in pairs(holder:GetAttributes()) do
+		if hasKidKeyword(key) then
+			if value == true
+				or (type(value) == "string" and value ~= "" and lower(value) ~= "false")
+				or (type(value) == "number" and value ~= 0) then
+				return true
 			end
+		elseif type(value) == "string" and hasKidKeyword(value) then
+			return true
 		end
 	end
-	-- Method 3: team name
+	for _, tag in ipairs(CollectionService:GetTags(holder)) do
+		if hasKidKeyword(tag) then return true end
+	end
+	return false
+end
+
+local function isKidPlayer(player, character)
+	if Config.Kid.MatchNames then
+		if hasKidKeyword(character.Name) or hasKidKeyword(player.Name) or hasKidKeyword(player.DisplayName) then
+			return true
+		end
+	end
+	if holderMatchesKid(character) or holderMatchesKid(player) then return true end
 	local team = player.Team
-	if team and hasKeyword(team.Name) then
-		return true, "team"
+	return team ~= nil and hasKidKeyword(team.Name)
+end
+
+-- NPC kids: called from the resource queue for every new Model.
+local function tryRegisterKidModel(inst)
+	if not Config.Kid.TrackNPCs or npcKids[inst] or not inst:IsA("Model") then return end
+	if Players:GetPlayerFromCharacter(inst) then return end
+
+	local matches = hasKidKeyword(inst.Name) or holderMatchesKid(inst)
+	if not matches then
+		local p = inst.Parent
+		matches = p ~= nil and p:IsA("Folder") and hasKidKeyword(p.Name) and inst:FindFirstChildOfClass("Humanoid") ~= nil
 	end
-	-- Method 4: CollectionService tags
-	for _, holder in ipairs({ character, player }) do
-		for _, tag in ipairs(CollectionService:GetTags(holder)) do
-			if hasKeyword(tag) then return true, "tag" end
-		end
+	if not matches then return end
+
+	local anc = inst.Parent
+	while anc and anc ~= Workspace do
+		if npcKids[anc] then return end -- covered by a parent kid model
+		anc = anc.Parent
 	end
-	return false, nil
+	npcKids[inst] = true
+	kidDirty = true
 end
 
 --------------------------------------------------------------------------------
--- SECTION 6: KID ESP
+-- KID ESP
 --------------------------------------------------------------------------------
-local function destroyKidEntry(player)
-	local e = kidEntries[player]
+local function destroyKidEntry(key)
+	local e = kidEntries[key]
 	if not e then return end
-	kidEntries[player] = nil
+	kidEntries[key] = nil
 	kidCount = math.max(0, kidCount - 1)
 	destroy(e.highlight)
 	destroy(e.gui)
 end
 
-local function createKidEntry(player, character)
+local function createKidEntry(key, character, displayName)
 	local highlight = new("Highlight", {
 		Name = "VF_Kid",
 		Adornee = character,
@@ -1041,16 +1071,16 @@ local function createKidEntry(player, character)
 		TextStrokeColor3 = C.Bg,
 	})
 	kidCount += 1
-	return { player = player, char = character, highlight = highlight, gui = gui, label = label, anchor = anchor, lastText = "" }
+	return { key = key, char = character, name = displayName, highlight = highlight,
+		gui = gui, label = label, anchor = anchor, lastText = "" }
 end
 
--- Entity discovery (throttled): decides who gets visuals.
 local function discoverKids()
 	local seen = {}
 	if Config.Kid.Enabled and espFolder then
-		for _, player in ipairs(Players:GetPlayers()) do
-			if player ~= LocalPlayer then
-				local character = player.Character
+		if Config.Kid.TrackPlayers then
+			for _, player in ipairs(Players:GetPlayers()) do
+				local character = player ~= LocalPlayer and player.Character
 				if character and character.Parent and getAnchorPart(character) then
 					local ok, isKid = pcall(isKidPlayer, player, character)
 					if ok and isKid then
@@ -1061,28 +1091,39 @@ local function discoverKids()
 							e = nil
 						end
 						if not e then
-							kidEntries[player] = createKidEntry(player, character)
+							kidEntries[player] = createKidEntry(player, character, player.DisplayName)
 						end
 					end
 				end
 			end
 		end
+		if Config.Kid.TrackNPCs then
+			for model in pairs(npcKids) do
+				if not isInWorld(model) then
+					npcKids[model] = nil
+				elseif getAnchorPart(model) then
+					seen[model] = true
+					if not kidEntries[model] then
+						kidEntries[model] = createKidEntry(model, model, model.Name)
+					end
+				end
+			end
+		end
 	end
-	for player in pairs(kidEntries) do
-		if not seen[player] then destroyKidEntry(player) end
+	for key in pairs(kidEntries) do
+		if not seen[key] then destroyKidEntry(key) end
 	end
 end
 
--- Rendering (per frame, no instance creation): only updates existing visuals.
 local function renderKids()
 	local cfg = Config.Kid
 	local root = getLocalRoot()
 	local rpos = root and root.Position
-	for player, e in pairs(kidEntries) do
+	for key, e in pairs(kidEntries) do
 		local character = e.char
 		local part = character and character.Parent and getAnchorPart(character)
 		if not part then
-			destroyKidEntry(player)
+			destroyKidEntry(key)
 		else
 			local dist = rpos and (part.Position - rpos).Magnitude or 0
 			local inRange = dist <= cfg.MaxDistance
@@ -1101,8 +1142,7 @@ local function renderKids()
 			local showTag = inRange and (cfg.ShowNames or cfg.ShowDistance)
 			setProp(e.gui, "Enabled", showTag and true or false)
 			if showTag then
-				local text = ""
-				if cfg.ShowNames then text = player.DisplayName end
+				local text = cfg.ShowNames and e.name or ""
 				if cfg.ShowDistance then
 					local d = string.format("%d studs", math.floor(dist))
 					text = (text ~= "") and (text .. "\n" .. d) or d
@@ -1118,7 +1158,7 @@ local function renderKids()
 end
 
 --------------------------------------------------------------------------------
--- SECTION 7: RESOURCE DETECTION
+-- RESOURCE DETECTION
 --------------------------------------------------------------------------------
 local pending, pHead, pTail = {}, 1, 0
 
@@ -1127,7 +1167,6 @@ local function enqueue(inst)
 	pending[pTail] = inst
 end
 
--- Returns the category name for an instance (by name, then attributes) or nil.
 local function classify(inst)
 	local name = inst.Name
 	local res = Config.Resource
@@ -1167,15 +1206,13 @@ local function tryRegisterResource(inst)
 	if not category then return end
 	if inst:IsA("Model") then
 		if inst:FindFirstChildOfClass("Humanoid") then return end
-		-- Container model whose children are the actual resources: let children register.
 		for _, child in ipairs(inst:GetChildren()) do
 			if (child:IsA("Model") or child:IsA("BasePart")) and classify(child) then return end
 		end
 	end
-	-- Skip nested parts of tracked models, and anything belonging to a character.
 	local anc, depth = inst.Parent, 0
 	while anc and anc ~= Workspace and depth < 40 do
-		if resEntries[anc] then return end
+		if resEntries[anc] or npcKids[anc] then return end
 		if anc:IsA("Model") and anc:FindFirstChildOfClass("Humanoid") then return end
 		anc = anc.Parent
 		depth += 1
@@ -1193,7 +1230,6 @@ local function tryRegisterResource(inst)
 	resCount += 1
 end
 
--- Time-budgeted queue processing: spreads the initial scan and new spawns across frames.
 local function processQueue(budget)
 	local t0 = os.clock()
 	local n = 0
@@ -1202,6 +1238,7 @@ local function processQueue(budget)
 		pending[pHead] = nil
 		pHead += 1
 		if inst and inst.Parent then
+			pcall(tryRegisterKidModel, inst)
 			pcall(tryRegisterResource, inst)
 		end
 		n += 1
@@ -1210,14 +1247,12 @@ local function processQueue(budget)
 	if pHead > pTail then pHead, pTail = 1, 0 end
 end
 
--- Stale sweep (throttled): remove resources that vanished without a removal event.
 local function sweepResources()
 	local now = os.clock()
 	for inst, e in pairs(resEntries) do
 		if not isInWorld(inst) then
 			removeResource(inst)
 		elseif e.highlight and not e.want and now - e.lastShown > 20 then
-			-- Free visuals that have been hidden for a long time.
 			destroy(e.highlight)
 			destroy(e.gui)
 			e.highlight, e.gui, e.label = nil, nil, nil
@@ -1226,7 +1261,7 @@ local function sweepResources()
 end
 
 --------------------------------------------------------------------------------
--- SECTION 8: RESOURCE ESP
+-- RESOURCE ESP
 --------------------------------------------------------------------------------
 local function ensureResourceVisuals(e)
 	if e.highlight and e.highlight.Parent and e.gui and e.gui.Parent then return end
@@ -1278,7 +1313,7 @@ local function renderResources()
 				if not (part and part.Parent) then
 					part = nil
 					if now >= e.nextPartCheck then
-						part = getAnchorPart(inst) -- handles missing PrimaryPart
+						part = getAnchorPart(inst)
 						e.part = part
 						e.nextPartCheck = now + 2
 						if e.gui then e.gui.Adornee = part end
@@ -1334,7 +1369,7 @@ local function renderResources()
 end
 
 --------------------------------------------------------------------------------
--- SECTION 9: HUNGER MONITORING
+-- HUNGER MONITORING
 --------------------------------------------------------------------------------
 local Hunger = {
 	value = nil, max = nil, percent = nil, delta = 0,
@@ -1357,7 +1392,6 @@ local function parseNumbers(text)
 	return nil, nil
 end
 
--- Best-effort search of attributes, Value objects, then hunger UI.
 local function findHungerSource()
 	local character = LocalPlayer.Character
 	local holders = { LocalPlayer }
@@ -1412,7 +1446,7 @@ local function readHunger(now)
 	end
 	if not ref and now >= Hunger.nextSearch then
 		Hunger.ref = findHungerSource()
-		Hunger.nextSearch = now + 8 -- throttled: avoid repeated descendant scans
+		Hunger.nextSearch = now + 8
 		ref = Hunger.ref
 	end
 	if not ref then
@@ -1475,7 +1509,6 @@ local function findFoodTool()
 	return nil
 end
 
--- Legitimate interaction only: equip + Tool:Activate (same as clicking with the tool).
 local function tryEat(now)
 	if Hunger.eating or now - Hunger.lastEat < Config.Hunger.EatCooldown then return end
 	Hunger.lastEat = now
@@ -1531,11 +1564,11 @@ local function monitorHunger()
 end
 
 --------------------------------------------------------------------------------
--- SECTION 10: COLLECTION ASSIST
+-- COLLECTION ASSIST
 --------------------------------------------------------------------------------
 local Collect = {
 	state = "Disabled", collected = 0, failed = 0,
-	busy = false, lastAttempt = 0, lockout = {}, -- lockout[inst] = os.clock() deadline
+	busy = false, lastAttempt = 0, lockout = {},
 }
 
 local function findPrompt(inst)
@@ -1572,7 +1605,6 @@ local function attemptCollect(e)
 			return
 		end
 
-		-- Success detection: resource (or its prompt) should disappear shortly after.
 		local success = false
 		for _ = 1, 10 do
 			task.wait(0.15)
@@ -1617,27 +1649,28 @@ local function collectionStep()
 			if part and part.Parent and isInWorld(inst) then
 				local d = (part.Position - pos).Magnitude
 				if d <= cfg.Radius and (not bestDist or d < bestDist) then
-					best, bestDist = e, d
+					local usable = type(Integration.CollectResource) == "function"
+					if not usable then
+						local p = findPrompt(inst)
+						usable = p ~= nil and p.Enabled and d <= p.MaxActivationDistance + 2
+					end
+					if usable then best, bestDist = e, d end
 				end
 			end
 		end
 	end
-	-- Drop expired lockouts for removed resources
 	for inst, deadline in pairs(Collect.lockout) do
 		if deadline <= now or not resEntries[inst] then Collect.lockout[inst] = nil end
 	end
 	if best then
 		attemptCollect(best)
 	else
-		Collect.state = "Idle (nothing in range)"
+		Collect.state = "Idle (nothing usable in range)"
 	end
 end
 
 --------------------------------------------------------------------------------
--- SECTION 12: PERFORMANCE MANAGEMENT (single throttled update loop)
---------------------------------------------------------------------------------
---------------------------------------------------------------------------------
--- SECTION 8b: TRACER LINES (2D lines drawn with pooled Frames + WorldToViewportPoint)
+-- TRACER LINES (pooled Frames + WorldToViewportPoint)
 --------------------------------------------------------------------------------
 local function buildTracerLayer()
 	local playerGui = LocalPlayer:WaitForChild("PlayerGui", 10)
@@ -1648,7 +1681,7 @@ local function buildTracerLayer()
 		Name = "VoidForestTracers",
 		ResetOnSpawn = false,
 		IgnoreGuiInset = true,
-		DisplayOrder = 999, -- below the main window (1000)
+		DisplayOrder = 999,
 		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 		Parent = playerGui,
 	})
@@ -1681,7 +1714,7 @@ local function renderTracers()
 			local v = camera:WorldToViewportPoint(worldPos)
 			local p = Vector2.new(v.X, v.Y)
 			if v.Z < 0 then
-				p = viewport - p -- target behind camera: mirror so the line points the right way
+				p = viewport - p
 			end
 			p = Vector2.new(clamp(p.X, -10000, 10000), clamp(p.Y, -10000, 10000))
 			local delta = p - origin
@@ -1696,7 +1729,6 @@ local function renderTracers()
 			line.Visible = true
 		end
 
-		-- Kid targets
 		if cfg.Kid and Config.Kid.Enabled then
 			local root = getLocalRoot()
 			for _, e in pairs(kidEntries) do
@@ -1707,7 +1739,6 @@ local function renderTracers()
 				end
 			end
 		end
-		-- Resource targets (same set the resource ESP is currently showing)
 		if cfg.Resources and Config.Resource.Enabled then
 			for _, e in ipairs(wantedList) do
 				local part = e.part
@@ -1724,6 +1755,9 @@ local function renderTracers()
 	end
 end
 
+--------------------------------------------------------------------------------
+-- STATUS UI + MAIN UPDATE LOOP
+--------------------------------------------------------------------------------
 local function refreshStatusUi()
 	if not ui.gui or not ui.gui.Parent then return end
 	local h = Hunger
@@ -1754,12 +1788,10 @@ local function step(dt)
 	if unloaded then return end
 	local perf = Config.Settings.PerformanceMode
 
-	-- Resource discovery: event-fed queue processed with a per-frame time budget.
 	if pHead <= pTail then
 		guard("ResourceQueue", processQueue, perf and 0.001 or 0.002)
 	end
 
-	-- Entity discovery (separated from rendering)
 	timers.kid += dt
 	if kidDirty or timers.kid >= (perf and 1.0 or 0.75) then
 		timers.kid = 0
@@ -1785,7 +1817,6 @@ local function step(dt)
 		guard("Collection", collectionStep)
 	end
 
-	-- Rendering: Kid ESP frame-based (10 Hz in performance mode); resources at 10/5 Hz.
 	timers.kidRender += dt
 	if not perf or timers.kidRender >= 0.1 then
 		timers.kidRender = 0
@@ -1811,7 +1842,7 @@ local function step(dt)
 end
 
 --------------------------------------------------------------------------------
--- SECTION 11: EVENT CONNECTIONS
+-- EVENT CONNECTIONS
 --------------------------------------------------------------------------------
 local function hookPlayer(player)
 	if player == LocalPlayer or playerConns[player] then return end
@@ -1836,7 +1867,6 @@ local function connectEvents()
 	track(Players.PlayerRemoving:Connect(unhookPlayer))
 	for _, p in ipairs(Players:GetPlayers()) do hookPlayer(p) end
 
-	-- Respawn handling for the local player
 	track(LocalPlayer.CharacterAdded:Connect(function()
 		Hunger.ref = nil
 		Hunger.nextSearch = 0
@@ -1844,15 +1874,17 @@ local function connectEvents()
 		kidDirty = true
 	end))
 
-	-- Event-driven resource discovery
 	track(Workspace.DescendantAdded:Connect(function(inst)
 		if inst:IsA("Model") or inst:IsA("BasePart") then enqueue(inst) end
 	end))
 	track(Workspace.DescendantRemoving:Connect(function(inst)
 		if resEntries[inst] then removeResource(inst) end
+		if npcKids[inst] then
+			npcKids[inst] = nil
+			destroyKidEntry(inst)
+		end
 	end))
 
-	-- Input: GUI toggle + shared drag handling
 	track(UserInputService.InputBegan:Connect(function(input, processed)
 		if processed or not ui.gui then return end
 		if input.KeyCode == Config.Settings.ToggleKey then ui.toggleVisible() end
@@ -1872,7 +1904,7 @@ local function connectEvents()
 end
 
 --------------------------------------------------------------------------------
--- SECTION 13: CLEANUP AND UNLOAD
+-- CLEANUP AND UNLOAD
 --------------------------------------------------------------------------------
 ResetConfig = function()
 	local fresh = makeDefaults()
@@ -1902,8 +1934,9 @@ Unload = function()
 		for _, c in ipairs(list) do pcall(function() c:Disconnect() end) end
 		playerConns[player] = nil
 	end
-	for player in pairs(kidEntries) do destroyKidEntry(player) end
+	for key in pairs(kidEntries) do destroyKidEntry(key) end
 	for inst in pairs(resEntries) do removeResource(inst) end
+	table.clear(npcKids)
 	table.clear(pending)
 	pHead, pTail = 1, 0
 	table.clear(Collect.lockout)
@@ -1926,11 +1959,23 @@ Unload = function()
 end
 API.Unload = function() Unload() end
 
+-- Name finder: _G.__VOID_FOREST_INSTANCE.Dump("kid")
+API.Dump = function(keyword, limit)
+	local n = 0
+	for _, inst in ipairs(Workspace:GetDescendants()) do
+		if (inst:IsA("Model") or inst:IsA("BasePart")) and containsPlain(inst.Name, keyword) then
+			print(inst.ClassName, inst:GetFullName())
+			n += 1
+			if n >= (limit or 50) then break end
+		end
+	end
+	print(string.format("[VOID FOREST] Dump '%s': %d result(s)", tostring(keyword), n))
+end
+
 --------------------------------------------------------------------------------
 -- INITIALIZATION
 --------------------------------------------------------------------------------
 do
-	-- Remove any leftover ESP folder from a previous run.
 	local leftover = Workspace:FindFirstChild("VoidForestESP")
 	if leftover then leftover:Destroy() end
 	espFolder = new("Folder", { Name = "VoidForestESP", Parent = Workspace })
@@ -1945,7 +1990,6 @@ do
 
 	connectEvents()
 
-	-- One-time initial resource scan, spread across frames by the budgeted queue.
 	local okScan, scanErr = pcall(function()
 		for _, inst in ipairs(Workspace:GetDescendants()) do
 			if inst:IsA("Model") or inst:IsA("BasePart") then enqueue(inst) end
